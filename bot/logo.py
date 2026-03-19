@@ -1,15 +1,17 @@
-"""Отправка сообщений с изображениями. Кэширует file_id после первой отправки."""
+"""Отправка сообщений с изображениями (MAX). Кэширует upload-токены после первой отправки."""
 
 import logging
 import os
 
-from aiogram.types import FSInputFile, Message
+from maxapi import Bot
+from maxapi.enums.upload_type import UploadType
+from maxapi.types.attachments.upload import AttachmentPayload, AttachmentUpload
+from maxapi.types.input_media import InputMedia
 
 logger = logging.getLogger(__name__)
 
 IMAGES_DIR = os.path.join(os.path.dirname(__file__), "..", "images")
 
-# Маппинг имён изображений на файлы
 IMAGE_FILES = {
     "logo": "dasha-main-logo.png",
     "voice_message": "dasha-voice-message.jpg",
@@ -22,8 +24,8 @@ IMAGE_FILES = {
     "error": "dasha_error.jpg",
 }
 
-# Кэш file_id по имени изображения
-_cached_file_ids: dict[str, str] = {}
+# Кэш upload-токенов по имени изображения
+_cached_tokens: dict[str, str] = {}
 
 
 def _get_image_path(image_name: str) -> str | None:
@@ -35,60 +37,90 @@ def _get_image_path(image_name: str) -> str | None:
     return path if os.path.exists(path) else None
 
 
-def _get_photo(image_name: str = "logo"):
-    """Вернуть file_id из кэша или FSInputFile для первой загрузки."""
-    cached = _cached_file_ids.get(image_name)
+def _get_photo_attachment(image_name: str = "logo"):
+    """Вернуть AttachmentUpload из кэша или InputMedia для первой загрузки."""
+    cached = _cached_tokens.get(image_name)
     if cached:
-        return cached
+        return AttachmentUpload(
+            type=UploadType.IMAGE,
+            payload=AttachmentPayload(token=cached),
+        )
     path = _get_image_path(image_name)
     if path:
-        return FSInputFile(path)
+        return InputMedia(path=path)
     return None
 
 
-def _cache_from_message(image_name: str, msg: Message) -> None:
-    """Сохранить file_id из ответа Telegram в кэш."""
-    if image_name not in _cached_file_ids and msg.photo:
-        _cached_file_ids[image_name] = msg.photo[-1].file_id
+def _cache_token_from_response(image_name: str, result) -> None:
+    """Извлечь upload-токен из ответа и сохранить в кэш."""
+    if image_name in _cached_tokens:
+        return
+    try:
+        msg = result.message
+        if msg and msg.body and msg.body.attachments:
+            for att in msg.body.attachments:
+                if hasattr(att, "payload") and hasattr(att.payload, "token"):
+                    token = att.payload.token
+                    if token:
+                        _cached_tokens[image_name] = token
+                        return
+    except Exception:
+        pass
 
 
 async def send_logo(
-    message: Message,
+    bot: Bot,
+    chat_id: int,
     text: str,
-    reply_markup=None,
+    attachments: list | None = None,
     parse_mode=None,
     image: str = "logo",
-) -> Message:
-    """Отправить сообщение с изображением (photo + caption)."""
-    photo = _get_photo(image)
-    if photo and len(text) <= 1024:
-        sent = await message.answer_photo(
-            photo=photo,
-            caption=text,
-            reply_markup=reply_markup,
-            parse_mode=parse_mode,
-        )
-        _cache_from_message(image, sent)
-        return sent
-    return await message.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+):
+    """Отправить сообщение с изображением + кнопками."""
+    all_attachments = []
+
+    photo = _get_photo_attachment(image)
+    if photo and len(text) <= 4000:
+        all_attachments.append(photo)
+
+    if attachments:
+        all_attachments.extend(attachments)
+
+    result = await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        attachments=all_attachments or None,
+        parse_mode=parse_mode,
+    )
+
+    if result and photo:
+        _cache_token_from_response(image, result)
+
+    return result
 
 
 async def edit_or_send_logo(
-    message: Message,
+    bot: Bot,
+    chat_id: int,
+    message_id: str | None,
     text: str,
-    reply_markup=None,
+    attachments: list | None = None,
     parse_mode=None,
     image: str = "logo",
 ) -> None:
     """Удалить старое сообщение и отправить новое с изображением."""
+    if message_id:
+        try:
+            await bot.delete_message(message_id=message_id)
+        except Exception:
+            pass
     try:
-        await message.delete()
-    except Exception:
-        pass
-    try:
-        await send_logo(message, text, reply_markup=reply_markup, parse_mode=parse_mode, image=image)
+        await send_logo(bot, chat_id, text, attachments=attachments,
+                        parse_mode=parse_mode, image=image)
     except Exception:
         try:
-            await message.answer(text, reply_markup=reply_markup, parse_mode=parse_mode)
+            await bot.send_message(chat_id=chat_id, text=text,
+                                   attachments=attachments or None,
+                                   parse_mode=parse_mode)
         except Exception:
             pass

@@ -2,51 +2,23 @@ import asyncio
 import logging
 import os
 import tempfile
-import threading
-import time
 import uuid
 
-from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.types import (
-    CallbackQuery,
-    FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
-
-from bot.states import AskQuestion, RenameRecord
+import aiohttp
+from maxapi import Bot, Router
+from maxapi.enums.attachment import AttachmentType
+from maxapi.filters.command import Command
+from maxapi.types.updates import BotStarted, MessageCallback, MessageCreated
 
 from bot.audio_splitter import extract_audio
 from bot.callbacks import dispatch_callback
-from bot.config import SUPPORTED_AUDIO_EXTENSIONS
-from bot.logo import send_logo
-from bot.database import (
-    add_referral,
-    deduct_balance,
-    find_user_by_ref_code,
-    get_or_create_user,
-    get_record,
-    get_records_count,
-    get_user_balance,
-    get_user_plan_info,
-    get_user_records,
-    get_user_settings,
-    has_sufficient_balance,
-    is_user_onboarded,
-    mark_payment_paid,
-    rename_record,
-    save_payment,
-    save_record,
-    set_user_onboarded,
-)
+from bot.config import MAX_BOT_LINK, MAX_BOT_TOKEN, SUPPORTED_AUDIO_EXTENSIONS
 from bot.keyboards import (
     ONBOARDING_MESSAGES,
     back_to_menu_kb,
-    error_kb,
+    callback_button,
     help_kb,
+    inline_keyboard,
     main_menu_kb,
     onboarding_kb,
     plans_kb,
@@ -55,18 +27,34 @@ from bot.keyboards import (
     settings_kb,
 )
 from bot.link_downloader import download_audio_from_url, extract_media_url
-from bot.payment import create_payment, get_payment_status
-from bot.summarizer import summarize_text
-from bot.s3_storage import upload_text
+from bot.logo import send_logo
+from bot.report_generator import answer_question
+from bot.s3_storage import is_configured as s3_is_configured, upload_text
+from bot.states import fsm, UserState
 from bot.transcriber import TranscriptionError, transcribe_audio
+
+from bot.database import (
+    add_referral,
+    deduct_balance,
+    find_user_by_ref_code,
+    get_or_create_user,
+    get_record,
+    get_referral_count,
+    get_referral_minutes_earned,
+    get_user_balance,
+    get_user_plan_info,
+    get_user_records,
+    get_user_ref_code,
+    get_user_settings,
+    is_user_onboarded,
+    rename_record,
+    save_record,
+)
 
 logger = logging.getLogger(__name__)
 
+bot = Bot(token=MAX_BOT_TOKEN)
 router = Router()
-
-# Хранилище контекста транскрибации для кнопки "Сделать саммари"
-# Ключ: callback payload (уникальный ID), значение: (text, audio_stem)
-_summary_context: dict[str, tuple[str, str]] = {}
 
 WELCOME_TEXT = (
     "👋 Привет! Я Даша.\n\n"
@@ -74,634 +62,597 @@ WELCOME_TEXT = (
     "Обрабатываю:\n"
     "🎵 Аудио и видео файлы\n"
     "🔗 Ссылки YouTube, VK, Instagram\n"
-    "💬 Голосовые из Telegram\n\n"
+    "💬 Голосовые сообщения\n\n"
     "Выбери, что хочешь сделать:"
 )
+
+
+@router.bot_started()
+async def cmd_start(event: BotStarted) -> None:
+    user = event.user
+    _register_user(user)
+    user_id = user.user_id
+    chat_id = event.chat_id
+
+    # Обработка реферальной ссылки (deep link payload)
+    if user_id and event.payload:
+        payload = event.payload
+        if payload.startswith("ref_"):
+            ref_code = payload[4:]
+            referrer_id = find_user_by_ref_code(ref_code)
+            if referrer_id and referrer_id != user_id:
+                if add_referral(referrer_id, user_id):
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text="🎉 Реферальный бонус активирован! Тебе и другу по +60 минут.",
+                    )
+
+    if user_id and not is_user_onboarded(user_id):
+        await send_logo(
+            bot, chat_id,
+            text=ONBOARDING_MESSAGES[1],
+            attachments=[onboarding_kb(1)],
+        )
+    else:
+        await _send_welcome(chat_id)
+
+
+@router.message_created(Command("start"))
+async def cmd_start_text(event: MessageCreated) -> None:
+    user = event.message.sender
+    if user:
+        _register_user(user)
+    chat_id = event.message.recipient.chat_id
+    user_id = user.user_id if user else 0
+    if user_id and not is_user_onboarded(user_id):
+        await send_logo(
+            bot, chat_id,
+            text=ONBOARDING_MESSAGES[1],
+            attachments=[onboarding_kb(1)],
+        )
+    else:
+        await _send_welcome(chat_id)
+
+
+@router.message_created(Command("record"))
+async def cmd_record(event: MessageCreated) -> None:
+    chat_id = event.message.recipient.chat_id
+    await send_logo(
+        bot, chat_id,
+        "🎤 Готова слушать! Запиши голосовое сообщение — я сразу его расшифрую ✨",
+        attachments=[back_to_menu_kb()],
+        image="voice_message",
+    )
+
+
+@router.message_created(Command("upload"))
+async def cmd_upload(event: MessageCreated) -> None:
+    chat_id = event.message.recipient.chat_id
+    await send_logo(
+        bot, chat_id,
+        "📤 Отправь мне файл или ссылку — я приму почти всё!\n\n"
+        "🎵 Аудио: MP3, WAV, OGG, FLAC, M4A\n"
+        "🎬 Видео: MP4, AVI, MOV, MKV, WebM\n"
+        "🔗 Ссылки: YouTube, TikTok, VK, Instagram и другие",
+        attachments=[back_to_menu_kb()],
+        image="send_file",
+    )
+
+
+@router.message_created(Command("records"))
+async def cmd_records(event: MessageCreated) -> None:
+    chat_id = event.message.recipient.chat_id
+    user_id = event.message.sender.user_id if event.message.sender else 0
+    records = get_user_records(user_id, limit=100)
+    if not records:
+        kb = inline_keyboard([
+            [callback_button("🎤 Записать аудио", "scenario:record")],
+            [callback_button("🔙 Главное меню", "menu:main")],
+        ])
+        await send_logo(
+            bot, chat_id,
+            "📁 Здесь пока пусто. Запиши первое аудио — и оно появится тут!",
+            attachments=[kb],
+            image="my_notes",
+        )
+    else:
+        await send_logo(
+            bot, chat_id,
+            f"📁 Твои записи ({len(records)} шт.):",
+            attachments=[records_list_kb(records, page=0)],
+            image="my_notes",
+        )
+
+
+@router.message_created(Command("plan"))
+async def cmd_plan(event: MessageCreated) -> None:
+    chat_id = event.message.recipient.chat_id
+    user_id = event.message.sender.user_id if event.message.sender else 0
+    balance = get_user_balance(user_id)
+    balance_str = "безлимит" if balance == -1 else f"{balance} мин"
+    await send_logo(
+        bot, chat_id,
+        f"⏱ Твой баланс: {balance_str}\n\n"
+        "⭐ Выбери тариф, который подходит именно тебе:",
+        attachments=[plans_kb()],
+        image="payments",
+    )
+
+
+@router.message_created(Command("balance"))
+async def cmd_balance(event: MessageCreated) -> None:
+    chat_id = event.message.recipient.chat_id
+    user_id = event.message.sender.user_id if event.message.sender else 0
+    plan_info = get_user_plan_info(user_id)
+    balance = plan_info["balance"]
+    balance_str = "безлимит" if balance == -1 else f"{balance} мин"
+    await send_logo(
+        bot, chat_id,
+        f"📋 Тариф: {plan_info['name']}\n⏱ Остаток: {balance_str}",
+        attachments=[back_to_menu_kb()],
+    )
+
+
+@router.message_created(Command("invite"))
+async def cmd_invite(event: MessageCreated) -> None:
+    chat_id = event.message.recipient.chat_id
+    user_id = event.message.sender.user_id if event.message.sender else 0
+    ref_code = get_user_ref_code(user_id)
+    count = get_referral_count(user_id)
+    earned = get_referral_minutes_earned(user_id)
+    ref_link = f"{MAX_BOT_LINK}?start=ref_{ref_code}"
+
+    await send_logo(
+        bot, chat_id,
+        f"💌 Пригласи друга!\n\n"
+        f"Поделись ссылкой — и вы оба получите по +60 минут бесплатно.\n\n"
+        f"🔗 Твоя ссылка: {ref_link}\n\n"
+        f"👥 Приглашено: {count}\n"
+        f"⏱ Заработано минут: {earned}",
+        attachments=[back_to_menu_kb()],
+        image="invite_friend",
+    )
+
+
+@router.message_created(Command("help"))
+async def cmd_help(event: MessageCreated) -> None:
+    chat_id = event.message.recipient.chat_id
+    await send_logo(
+        bot, chat_id,
+        "❓ Чем могу помочь?",
+        attachments=[help_kb()],
+        image="faq",
+    )
+
+
+@router.message_created(Command("settings"))
+async def cmd_settings(event: MessageCreated) -> None:
+    chat_id = event.message.recipient.chat_id
+    user_id = event.message.sender.user_id if event.message.sender else 0
+    s = get_user_settings(user_id)
+    await send_logo(
+        bot, chat_id,
+        "⚙️ Настройки:",
+        attachments=[settings_kb(s)],
+    )
+
+
+@router.message_callback()
+async def on_callback(event: MessageCallback) -> None:
+    payload = event.callback.payload or ""
+    user_id = event.callback.user.user_id
+    chat_id = event.message.recipient.chat_id if event.message else None
+    message_id = event.message.body.mid if event.message and event.message.body else None
+
+    if not chat_id:
+        logger.warning("Callback без chat_id: %s", payload)
+        return
+
+    logger.info("Callback от user=%s: %s", user_id, payload)
+
+    handled = await dispatch_callback(bot, chat_id, message_id, user_id, payload)
+    if handled:
+        return
+
+    # Неизвестный callback
+    await bot.send_message(
+        chat_id=chat_id,
+        text="⚙️ Эта функция пока в разработке.",
+        attachments=[back_to_menu_kb()],
+    )
+
 
 DOWNLOADING_TEXT = "⏳ Скачиваю аудио…"
 PREPARING_TEXT = "⏳ Подготавливаю аудио…"
 
 INVALID_FILE_TEXT = (
-    "❌ Пожалуйста, отправьте аудиофайл, голосовое, видеосообщение "
-    "или ссылку на YouTube / Instagram / VK / Одноклассники видео.\n"
-    "Поддерживаемые форматы: mp3, mp4, m4a, wav, webm, ogg, mpeg, mpga.\n"
-    "Ссылки: YouTube, Instagram (Reels, посты с видео), VK Видео, Одноклассники."
+    "❌ Отправь аудиофайл, голосовое, видеосообщение "
+    "или ссылку на YouTube / Instagram / VK / Одноклассники видео.\n\n"
+    "Поддерживаемые форматы: MP3, MP4, M4A, WAV, WebM, OGG.\n"
+    "Ссылки: YouTube, Instagram, VK, Одноклассники."
 )
 
 
-@router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
-    _register_user(message.from_user)
-    user_id = message.from_user.id if message.from_user else None
+@router.message_created()
+async def on_message(event: MessageCreated) -> None:
+    """Обработка входящих сообщений: медиа-вложения, ссылки, FSM-состояния."""
+    message = event.message
+    chat_id = message.recipient.chat_id
+    user_id = message.sender.user_id if message.sender else 0
 
-    # Обработка реферальной ссылки: /start ref_{code}
-    if user_id and message.text:
-        args = message.text.split(maxsplit=1)
-        if len(args) > 1 and args[1].startswith("ref_"):
-            ref_code = args[1][4:]
-            referrer_id = find_user_by_ref_code(ref_code)
-            if referrer_id and referrer_id != user_id:
-                if add_referral(referrer_id, user_id):
-                    await message.answer(
-                        "🎉 Реферальный бонус активирован! Тебе и другу по +60 минут."
-                    )
-
-    if user_id and not is_user_onboarded(user_id):
-        await send_logo(message, ONBOARDING_MESSAGES[1], reply_markup=onboarding_kb(1))
-    else:
-        await _send_welcome(message)
-
-
-@router.message(Command("record"))
-async def cmd_record(message: Message) -> None:
-    await send_logo(
-        message,
-        "🎤 Готова слушать! Запиши голосовое сообщение — я сразу его расшифрую ✨",
-        reply_markup=back_to_menu_kb(),
-        image="voice_message",
-    )
-
-
-@router.message(Command("upload"))
-async def cmd_upload(message: Message) -> None:
-    await send_logo(
-        message,
-        "📤 Отправь мне файл или ссылку — я приму почти всё!\n\n"
-        "🎵 Аудио: MP3, WAV, OGG, FLAC, M4A\n"
-        "🎬 Видео: MP4, AVI, MOV, MKV, WebM\n"
-        "🔗 Ссылки: YouTube, TikTok, VK, Instagram и другие",
-        reply_markup=back_to_menu_kb(),
-        image="send_file",
-    )
-
-
-@router.message(Command("records"))
-async def cmd_records(message: Message) -> None:
-    user_id = message.from_user.id if message.from_user else 0
-    records = get_user_records(user_id, limit=100)
-    if not records:
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎤 Записать аудио", callback_data="scenario:record")],
-            [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
-        ])
-        await send_logo(
-            message,
-            "📁 Здесь пока пусто. Запиши первое аудио — и оно появится тут!",
-            reply_markup=kb,
-            image="my_notes",
-        )
-    else:
-        await send_logo(
-            message,
-            f"📁 Твои записи ({len(records)} шт.):",
-            reply_markup=records_list_kb(records, page=0),
-            image="my_notes",
-        )
-
-
-@router.message(Command("plan"))
-async def cmd_plan(message: Message) -> None:
-    user_id = message.from_user.id if message.from_user else 0
-    plan_info = get_user_plan_info(user_id)
-    await send_logo(
-        message,
-        "⭐ Выбери тариф, который подходит именно тебе:",
-        reply_markup=plans_kb(current_code=plan_info["code"]),
-        image="payments",
-    )
-
-
-@router.message(Command("balance"))
-async def cmd_balance(message: Message) -> None:
-    user_id = message.from_user.id if message.from_user else 0
-    plan_info = get_user_plan_info(user_id)
-    balance = plan_info["balance"]
-    if balance == -1:
-        balance_str = "безлимит ♾"
-    else:
-        balance_str = f"{balance} мин"
-    await send_logo(
-        message,
-        f"📋 Тариф: {plan_info['name']}\n⏱ Остаток: {balance_str}",
-        reply_markup=back_to_menu_kb(),
-    )
-
-
-@router.message(Command("invite"))
-async def cmd_invite(message: Message) -> None:
-    from bot.database import get_referral_count, get_referral_minutes_earned, get_user_ref_code
-
-    user_id = message.from_user.id if message.from_user else 0
-    ref_code = get_user_ref_code(user_id)
-    count = get_referral_count(user_id)
-    earned = get_referral_minutes_earned(user_id)
-
-    bot_info = await message.bot.get_me()
-    bot_username = bot_info.username or "dasha_bot"
-    ref_link = f"https://t.me/{bot_username}?start=ref_{ref_code}"
-
-    await send_logo(
-        message,
-        f"💌 <b>Пригласи друга!</b>\n\n"
-        f"Поделись ссылкой — и вы оба получите по <b>+60 минут</b> бесплатно.\n\n"
-        f"🔗 Твоя ссылка:\n<code>{ref_link}</code>\n\n"
-        f"👥 Приглашено: {count}\n"
-        f"⏱ Заработано минут: {earned}",
-        parse_mode="HTML",
-        reply_markup=back_to_menu_kb(),
-        image="invite_friend",
-    )
-
-
-@router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    await send_logo(message, "❓ Чем могу помочь?", reply_markup=help_kb(), image="faq")
-
-
-@router.message(Command("settings"))
-async def cmd_settings(message: Message) -> None:
-    user_id = message.from_user.id if message.from_user else 0
-    s = get_user_settings(user_id)
-    await send_logo(message, "⚙️ Настройки:", reply_markup=settings_kb(s))
-
-
-@router.message(F.audio | F.voice | F.video_note | F.video | F.document)
-async def on_audio(message: Message, bot: Bot) -> None:
-    user_id = message.from_user.id if message.from_user else 0
-    if not has_sufficient_balance(user_id):
-        await send_logo(
-            message,
-            "⚠️ У тебя закончились минуты транскрибации.\n"
-            "Пополни баланс или пригласи друга!",
-            reply_markup=error_kb("limit_exceeded"),
-            image="time_limit",
-        )
+    # Пропускаем команды — они обрабатываются отдельными хендлерами
+    text = message.body.text if message.body else None
+    if text and text.startswith("/"):
         return
 
+    # Проверяем наличие медиа-вложений
+    attachments = message.body.attachments if message.body else None
+    if attachments:
+        for attachment in attachments:
+            if attachment.type in (
+                AttachmentType.AUDIO,
+                AttachmentType.VIDEO,
+                AttachmentType.FILE,
+            ):
+                await _handle_media_attachment(chat_id, user_id, attachment)
+                return
+
+    # Текстовое сообщение — проверяем FSM-состояния
+    state = fsm.get_state(user_id)
+
+    if state == UserState.WAITING_FOR_TITLE:
+        await _handle_rename(chat_id, user_id, text)
+        return
+
+    if state == UserState.WAITING_FOR_QUESTION:
+        await _handle_qa_question(chat_id, user_id, text)
+        return
+
+    # Проверяем URL (YouTube, VK, Instagram и т.д.)
+    if text:
+        url = extract_media_url(text)
+        if url:
+            await _handle_url(chat_id, user_id, url)
+            return
+
+    # Неизвестное сообщение
+    await send_logo(bot, chat_id, INVALID_FILE_TEXT, attachments=[back_to_menu_kb()])
+
+
+async def _handle_media_attachment(
+    chat_id: int, user_id: int, attachment,
+) -> None:
+    """Скачать файл из вложения, транскрибировать, сохранить."""
+    # Определяем URL и имя файла
     is_video = False
 
-    if message.audio:
-        file_id = message.audio.file_id
-        filename = message.audio.file_name or f"audio_{file_id}.mp3"
-    elif message.voice:
-        file_id = message.voice.file_id
-        filename = f"voice_{file_id}.ogg"
-    elif message.video_note:
-        file_id = message.video_note.file_id
-        filename = f"videonote_{file_id}.mp4"
+    if attachment.type == AttachmentType.AUDIO:
+        download_url = attachment.payload.url if attachment.payload else None
+        filename = "audio.ogg"
+    elif attachment.type == AttachmentType.VIDEO:
         is_video = True
-    elif message.video:
-        file_id = message.video.file_id
-        filename = message.video.file_name or f"video_{file_id}.mp4"
-        is_video = True
-    elif message.document:
-        file_id = message.document.file_id
-        filename = message.document.file_name or ""
+        download_url = None
+        if attachment.urls:
+            download_url = (
+                attachment.urls.mp4_720
+                or attachment.urls.mp4_480
+                or attachment.urls.mp4_360
+                or attachment.urls.mp4_240
+            )
+        filename = "video.mp4"
+    elif attachment.type == AttachmentType.FILE:
+        download_url = attachment.payload.url if attachment.payload else None
+        filename = getattr(attachment, "filename", None) or "file"
         ext = os.path.splitext(filename)[1].lower()
         if ext not in SUPPORTED_AUDIO_EXTENSIONS:
-            await send_logo(message, INVALID_FILE_TEXT,
-                            reply_markup=error_kb("unsupported_format"), image="error")
+            await bot.send_message(chat_id=chat_id, text=INVALID_FILE_TEXT)
             return
     else:
-        await send_logo(message, INVALID_FILE_TEXT,
-                        reply_markup=error_kb("unsupported_format"), image="error")
         return
 
-    status_msg = await message.answer(DOWNLOADING_TEXT)
+    if not download_url:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="❌ Не удалось получить ссылку на файл.",
+        )
+        return
+
+    status_result = await bot.send_message(chat_id=chat_id, text=DOWNLOADING_TEXT)
+    status_mid = None
+    if status_result and status_result.message and status_result.message.body:
+        status_mid = status_result.message.body.mid
+
     tmp_dir = tempfile.mkdtemp(prefix="transcriber_")
 
     try:
         dest_path = os.path.join(tmp_dir, filename)
-        tg_file = await bot.get_file(file_id)
-        await bot.download_file(tg_file.file_path, dest_path)
+        async with aiohttp.ClientSession() as session:
+            async with session.get(download_url) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+                with open(dest_path, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(64 * 1024):
+                        f.write(chunk)
+
         logger.info("Скачан файл: %s", dest_path)
 
         if is_video:
             dest_path = await extract_audio(dest_path)
             logger.info("Аудио извлечено из видео: %s", dest_path)
 
-        await _process_audio(message, dest_path, tmp_dir, status_msg)
+        await _process_audio(chat_id, user_id, dest_path, status_mid)
 
     except TranscriptionError as exc:
         logger.error("Ошибка транскрибации: %s", exc)
-        await send_logo(message, f"❌ {exc}", reply_markup=error_kb("transcription_error"),
-                        image="error")
+        await bot.send_message(chat_id=chat_id, text=f"❌ {exc}")
 
     except Exception as exc:
         logger.exception("Непредвиденная ошибка: %s", exc)
-        await send_logo(message, "❌ Произошла ошибка при обработке файла.",
-                        reply_markup=error_kb("transcription_error"), image="error")
+        await bot.send_message(
+            chat_id=chat_id, text="❌ Произошла ошибка при обработке файла.",
+        )
 
     finally:
         _cleanup_tmp(tmp_dir)
 
 
-@router.message(RenameRecord.waiting_for_title, F.text)
-async def on_rename_title(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    record_id = data.get("rename_record_id")
-    await state.clear()
+async def _handle_url(chat_id: int, user_id: int, url: str) -> None:
+    """Скачать аудио по ссылке (YouTube и т.д.) и транскрибировать."""
+    status_result = await bot.send_message(
+        chat_id=chat_id, text="⏳ Скачиваю аудио по ссылке…",
+    )
+    status_mid = None
+    if status_result and status_result.message and status_result.message.body:
+        status_mid = status_result.message.body.mid
 
-    new_title = (message.text or "").strip()[:100]
-    if not new_title:
-        await message.answer("⚠️ Название не может быть пустым.")
-        return
-
-    if not record_id:
-        await message.answer("⚠️ Запись не найдена.")
-        return
-
-    rename_record(record_id, new_title)
-    record = get_record(record_id)
-    if record:
-        from bot.keyboards import record_card_kb
-        await send_logo(
-            message,
-            f"✅ Запись переименована в «{new_title}»",
-            reply_markup=record_card_kb(record_id),
-        )
-    else:
-        await send_logo(message, "✅ Запись переименована.", reply_markup=back_to_menu_kb())
-
-
-@router.message(AskQuestion.waiting_for_question, F.text)
-async def on_question(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    record_id = data.get("qa_record_id")
-
-    if not record_id:
-        await state.clear()
-        await message.answer("⚠️ Запись не найдена.")
-        return
-
-    record = get_record(record_id)
-    if not record:
-        await state.clear()
-        await message.answer("⚠️ Запись не найдена.")
-        return
-
-    from bot.callbacks import _load_transcription
-    text = await _load_transcription(record)
-    if not text.strip():
-        await state.clear()
-        await message.answer("⚠️ Текст записи пуст.")
-        return
-
-    question = (message.text or "").strip()
-    status_msg = await message.answer("⏳ Ищу ответ на вопрос…")
-
-    from bot.report_generator import answer_question
-    result = await asyncio.to_thread(answer_question, text, question)
-
-    if not result:
-        try:
-            await status_msg.edit_text("❌ Не удалось найти ответ на вопрос.")
-        except Exception:
-            pass
-        return
-
-    try:
-        await status_msg.delete()
-    except Exception:
-        pass
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Назад к действиям", callback_data=f"questions:back:{record_id}")],
-    ])
-
-    expandable = f"<blockquote expandable>{result}</blockquote>"
-    if len(expandable) < 4096:
-        try:
-            await message.answer(expandable, parse_mode="HTML", reply_markup=kb)
-        except Exception:
-            await message.answer(result, parse_mode=None, reply_markup=kb)
-    else:
-        await message.answer(result, parse_mode=None, reply_markup=kb)
-
-
-@router.message(F.text)
-async def on_text(message: Message, bot: Bot) -> None:
-    url = extract_media_url(message.text or "")
-    if url:
-        await _handle_url(message, url)
-    else:
-        await send_logo(message, INVALID_FILE_TEXT,
-                        reply_markup=error_kb("unsupported_format"), image="error")
-
-
-@router.callback_query()
-async def on_callback(callback: CallbackQuery, bot: Bot, state: FSMContext) -> None:
-    await callback.answer()
-    payload = callback.data or ""
-    user_id = callback.from_user.id
-
-    # Новый dispatch по префиксам
-    if await dispatch_callback(callback, state):
-        return
-
-    # Legacy-маршруты подписки
-    if payload == "sub_info":
-        await _handle_sub_info(callback.message, user_id)
-        return
-
-    if payload == "sub_pay":
-        await _handle_sub_pay(callback.message)
-        return
-
-    if payload == "sub_topup":
-        await _handle_sub_topup(callback.message, bot, user_id)
-        return
-
-    if payload == "sub_back":
-        await _send_welcome(callback.message)
-        return
-
-    # Legacy: саммари по старому callback ID
-    context = _summary_context.pop(payload, None)
-    if not context:
-        await callback.message.answer(
-            "⚠️ Данные не найдены. Попробуйте отправить аудио ещё раз."
-        )
-        return
-
-    text, audio_stem = context
-    await _handle_summary(callback.message, text, audio_stem)
-
-
-async def _send_welcome(message: Message) -> None:
-    await send_logo(message, WELCOME_TEXT, reply_markup=main_menu_kb())
-
-
-async def _handle_url(message: Message, url: str) -> None:
-    user_id = message.from_user.id if message.from_user else 0
-    if not has_sufficient_balance(user_id):
-        await send_logo(
-            message,
-            "⚠️ У тебя закончились минуты транскрибации.\n"
-            "Пополни баланс или пригласи друга!",
-            reply_markup=error_kb("limit_exceeded"),
-            image="time_limit",
-        )
-        return
-
-    status_msg = await message.answer("⏳ Скачиваю аудио по ссылке…")
     tmp_dir = tempfile.mkdtemp(prefix="transcriber_url_")
 
     try:
         audio_path = await asyncio.to_thread(download_audio_from_url, url, tmp_dir)
         logger.info("Аудио скачано из URL: %s → %s", url, audio_path)
 
-        await _process_audio(message, audio_path, tmp_dir, status_msg)
+        await _process_audio(chat_id, user_id, audio_path, status_mid)
 
     except RuntimeError as exc:
         logger.error("Ошибка скачивания по ссылке: %s", exc)
-        await send_logo(message, f"❌ {exc}", reply_markup=error_kb("unavailable_link"),
-                        image="error")
+        await bot.send_message(chat_id=chat_id, text=f"❌ {exc}")
 
     except TranscriptionError as exc:
         logger.error("Ошибка транскрибации: %s", exc)
-        await send_logo(message, f"❌ {exc}", reply_markup=error_kb("transcription_error"),
-                        image="error")
+        await bot.send_message(chat_id=chat_id, text=f"❌ {exc}")
 
     except Exception as exc:
         logger.exception("Непредвиденная ошибка: %s", exc)
-        await send_logo(message, "❌ Произошла ошибка при обработке ссылки.",
-                        reply_markup=error_kb("transcription_error"), image="error")
+        await bot.send_message(
+            chat_id=chat_id, text="❌ Произошла ошибка при обработке ссылки.",
+        )
 
     finally:
         _cleanup_tmp(tmp_dir)
 
 
 async def _process_audio(
-    message: Message,
+    chat_id: int,
+    user_id: int,
     audio_path: str,
-    tmp_dir: str,
-    status_msg: Message | None,
+    status_mid: str | None,
 ) -> None:
-    def _report_progress(current: int, total: int) -> None:
-        if status_msg is None:
-            return
-        pct = current * 100 // total
-        try:
-            async def _update_status(p: int = pct) -> None:
-                try:
-                    await status_msg.edit_text(f"⏳ Транскрибирую аудио… {p}%")
-                except Exception:
-                    pass
-            asyncio.ensure_future(_update_status())
-        except Exception as exc:
-            logger.warning("Не удалось обновить статус прогресса: %s", exc)
+    """Транскрибировать аудиофайл, сохранить запись, отправить результат."""
 
-    if status_msg:
-        await status_msg.edit_text(PREPARING_TEXT)
+    async def _update_status(text: str) -> None:
+        if status_mid:
+            try:
+                await bot.edit_message(message_id=status_mid, text=text)
+            except Exception:
+                pass
+
+    def _report_progress(current: int, total: int) -> None:
+        pct = current * 100 // total
+        asyncio.ensure_future(_update_status(f"⏳ Транскрибирую аудио… {pct}%"))
+
+    await _update_status(PREPARING_TEXT)
 
     text = await transcribe_audio(audio_path, _report_progress)
 
     if not text.strip():
-        await message.answer("⚠️ Не удалось распознать речь в аудио.")
+        await bot.send_message(
+            chat_id=chat_id, text="⚠️ Не удалось распознать речь в аудио.",
+        )
         return
 
-    audio_stem = os.path.splitext(os.path.basename(audio_path))[0]
-    txt_path = os.path.join(tmp_dir, audio_stem + ".txt")
-    with open(txt_path, "w", encoding="utf-8") as f:
-        f.write(text)
+    await _update_status("⏳ Сохраняю результат…")
 
-    if status_msg:
-        await status_msg.edit_text("⏳ Отправляю результат…")
-
-    # Определяем длительность аудио для списания минут
-    duration_seconds = None
-    try:
-        import subprocess
-        probe = await asyncio.to_thread(
-            subprocess.run,
-            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", audio_path],
-            capture_output=True, text=True, timeout=10,
-        )
-        if probe.returncode == 0 and probe.stdout.strip():
-            duration_seconds = int(float(probe.stdout.strip()))
-    except Exception as exc:
-        logger.warning("Не удалось определить длительность аудио: %s", exc)
-
-    # Списываем минуты (округляем вверх)
-    user_id = message.from_user.id if message.from_user else 0
-    if duration_seconds and duration_seconds > 0:
-        minutes_to_deduct = max(1, (duration_seconds + 59) // 60)
-        deduct_balance(user_id, minutes_to_deduct)
-
-    # Сохраняем запись в БД + текст в S3
+    # Сохраняем запись в БД
     record_id = uuid.uuid4().hex[:16]
+    audio_stem = os.path.splitext(os.path.basename(audio_path))[0]
     title = audio_stem[:100] or "Запись"
+
+    # Сохраняем текст в S3
+    s3_key = None
+    if s3_is_configured():
+        try:
+            s3_key = upload_text(user_id, record_id, text, title=title)
+        except Exception as exc:
+            logger.warning("Не удалось загрузить текст в S3: %s", exc)
+    else:
+        logger.debug("S3 не настроен, текст будет сохранён только в БД")
+
     try:
-        s3_key = await asyncio.to_thread(upload_text, user_id, record_id, text, audio_stem)
         save_record(
             record_id=record_id,
             user_id=user_id,
             title=title,
+            transcription_text=text if not s3_key else None,
             text_s3_key=s3_key,
-            duration_seconds=duration_seconds,
         )
     except Exception as exc:
         logger.error("Ошибка сохранения записи: %s", exc)
 
-    # Также сохраняем в legacy-контекст для обратной совместимости
-    _summary_context[record_id] = (text, audio_stem)
+    await _update_status("✅ Транскрибация завершена!")
 
+    # Отправляем текст
     kb = post_transcription_kb(record_id)
-    await message.answer_document(FSInputFile(txt_path), reply_markup=kb)
-    logger.info("Транскрипция отправлена в чат %s", message.chat.id)
+    if len(text) < 4000:
+        await bot.send_message(chat_id=chat_id, text=text, attachments=[kb])
+    else:
+        # Длинный текст — отправляем файлом + обрезанный превью
+        import tempfile as _tf
+        tmp_dir = _tf.mkdtemp(prefix="result_")
+        txt_path = os.path.join(tmp_dir, f"{title}.txt")
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.write(text)
 
-    # if len(text) < 4096:
-    #     await message.answer(text, parse_mode=None)
+        from maxapi.types.input_media import InputMedia
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"📄 {title}",
+            attachments=[InputMedia(path=txt_path), kb],
+        )
 
-    if status_msg:
-        await status_msg.edit_text("✅ Транскрибация завершена!")
+        try:
+            os.remove(txt_path)
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
 
-
-async def _handle_sub_info(message: Message, user_id: int) -> None:
-    balance = get_user_balance(user_id)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💳 Оплатить подписку", callback_data="sub_pay")],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="sub_back")],
-    ])
-    await message.answer(f"💰 Ваш текущий баланс: {balance} руб.", reply_markup=kb)
-
-
-async def _handle_sub_pay(message: Message) -> None:
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💵 Пополнить на 1000 рублей", callback_data="sub_topup")],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="sub_info")],
-    ])
-    await message.answer("Выберите сумму пополнения:", reply_markup=kb)
+    logger.info("Транскрипция отправлена в чат %s", chat_id)
 
 
-async def _handle_sub_topup(message: Message, bot: Bot, user_id: int) -> None:
-    await message.answer("⏳ Создаю платёж…")
+async def _handle_rename(chat_id: int, user_id: int, text: str | None) -> None:
+    """Обработка нового названия записи (FSM: WAITING_FOR_TITLE)."""
+    data = fsm.get_data(user_id)
+    record_id = data.get("rename_record_id")
+    fsm.clear(user_id)
 
-    result = await asyncio.to_thread(create_payment, 1000, "Пополнение баланса — тариф Basic")
-    if not result:
-        await message.answer("❌ Не удалось создать платёж. Попробуйте позже.")
+    if not text or not text.strip():
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Название не может быть пустым.",
+            attachments=[back_to_menu_kb()],
+        )
         return
 
-    payment_id, payment_url = result
+    if not record_id:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Запись не найдена.",
+            attachments=[back_to_menu_kb()],
+        )
+        return
 
+    new_title = text.strip()[:100]
     try:
-        save_payment(payment_id, user_id, 1000, subscription_code="basic")
+        rename_record(record_id, new_title)
     except Exception as exc:
-        logger.error("Ошибка сохранения платежа %s: %s", payment_id, exc)
+        logger.error("Ошибка переименования записи %s: %s", record_id, exc)
+        await bot.send_message(
+            chat_id=chat_id, text="❌ Не удалось переименовать запись.",
+        )
+        return
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="💳 Оплатить", url=payment_url),
-    ]])
-    await message.answer("Нажмите кнопку ниже для оплаты:", reply_markup=kb)
-
-    loop = asyncio.get_running_loop()
-    threading.Thread(
-        target=_poll_payment,
-        args=(bot, loop, message.chat.id, user_id, payment_id),
-        daemon=True,
-    ).start()
+    from bot.keyboards import record_card_kb
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"✅ Запись переименована: «{new_title}»",
+        attachments=[record_card_kb(record_id)],
+    )
 
 
-def _poll_payment(
-    bot: Bot,
-    loop: asyncio.AbstractEventLoop,
-    chat_id: int,
-    user_id: int,
-    payment_id: str,
-) -> None:
-    """Поллинг статуса платежа каждые 5 сек, до 10 минут."""
-    deadline = time.time() + 600
-    while time.time() < deadline:
-        time.sleep(5)
+async def _handle_qa_question(chat_id: int, user_id: int, text: str | None) -> None:
+    """Обработка вопроса по тексту записи (FSM: WAITING_FOR_QUESTION)."""
+    data = fsm.get_data(user_id)
+    record_id = data.get("qa_record_id")
+
+    if not text or not text.strip():
+        await bot.send_message(chat_id=chat_id, text="⚠️ Напиши вопрос текстом.")
+        return
+
+    if not record_id:
+        fsm.clear(user_id)
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Запись не найдена.",
+            attachments=[back_to_menu_kb()],
+        )
+        return
+
+    record = get_record(record_id)
+    if not record:
+        fsm.clear(user_id)
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Запись не найдена.",
+            attachments=[back_to_menu_kb()],
+        )
+        return
+
+    # Загружаем транскрипцию
+    from bot.s3_storage import download_text
+    s3_key = record.get("text_s3_key")
+    if s3_key:
+        transcription = await asyncio.to_thread(download_text, s3_key)
+    else:
+        transcription = record.get("transcription_text") or ""
+
+    if not transcription.strip():
+        await bot.send_message(chat_id=chat_id, text="⚠️ Текст записи пуст.")
+        return
+
+    status_result = await bot.send_message(chat_id=chat_id, text="⏳ Думаю над ответом…")
+    status_mid = None
+    if status_result and status_result.message and status_result.message.body:
+        status_mid = status_result.message.body.mid
+
+    answer = await asyncio.to_thread(answer_question, transcription, text.strip())
+
+    if status_mid:
         try:
-            status = get_payment_status(payment_id)
-        except Exception as exc:
-            logger.error("Ошибка проверки статуса платежа %s: %s", payment_id, exc)
-            continue
+            await bot.delete_message(message_id=status_mid)
+        except Exception:
+            pass
 
-        if status == "succeeded":
-            try:
-                mark_payment_paid(payment_id, user_id)
-                new_balance = get_user_balance(user_id)
-                if new_balance == -1:
-                    bal_str = "безлимит ♾"
-                else:
-                    bal_str = f"{new_balance} мин"
-                asyncio.run_coroutine_threadsafe(
-                    bot.send_message(
-                        chat_id,
-                        f"✅ Оплата прошла успешно!\nТвой баланс: {bal_str}",
-                    ),
-                    loop,
-                )
-            except Exception as exc:
-                logger.error("Ошибка зачисления платежа %s: %s", payment_id, exc)
-            return
+    if not answer:
+        await bot.send_message(
+            chat_id=chat_id, text="❌ Не удалось найти ответ в тексте записи.",
+        )
+        return
 
-        if status == "canceled":
-            asyncio.run_coroutine_threadsafe(
-                bot.send_message(chat_id, "❌ Платёж отменён."),
-                loop,
-            )
-            return
+    kb = inline_keyboard([
+        [callback_button("🔙 Назад к действиям", f"questions:back:{record_id}")],
+    ])
+    await bot.send_message(
+        chat_id=chat_id,
+        text=answer,
+        attachments=[kb],
+    )
 
 
-async def _handle_summary(message: Message, text: str, audio_stem: str) -> None:
-    status_msg = await message.answer("⏳ Создаю краткий отчёт…")
-    tmp_dir = tempfile.mkdtemp(prefix="summary_")
-
+def _cleanup_tmp(tmp_dir: str) -> None:
+    """Удалить временную директорию со всеми файлами."""
+    import shutil
     try:
-        summary = await asyncio.to_thread(summarize_text, text)
-        if not summary:
-            await message.answer("❌ Не удалось создать краткий отчёт.")
-            return
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception:
+        pass
 
-        summary_path = os.path.join(tmp_dir, f"summary_{audio_stem}.txt")
-        with open(summary_path, "w", encoding="utf-8") as f:
-            f.write(summary)
 
-        await status_msg.edit_text("⏳ Отправляю краткий отчёт…")
-        await message.answer_document(FSInputFile(summary_path))
-        logger.info("Саммари отправлено в чат %s", message.chat.id)
-
-        expandable = f"<blockquote expandable>{summary}</blockquote>"
-        if len(expandable) < 4096:
-            try:
-                await message.answer(expandable, parse_mode="HTML")
-            except Exception:
-                await message.answer(summary)
-
-        await status_msg.edit_text("✅ Краткий отчёт готов!")
-
-    except Exception as exc:
-        logger.exception("Ошибка при создании саммари: %s", exc)
-        await send_logo(message, "❌ Произошла ошибка при создании саммари.",
-                        reply_markup=error_kb("transcription_error"), image="error")
-
-    finally:
-        _cleanup_tmp(tmp_dir)
+async def _send_welcome(chat_id: int) -> None:
+    await send_logo(
+        bot, chat_id,
+        text=WELCOME_TEXT,
+        attachments=[main_menu_kb()],
+    )
 
 
 def _register_user(user: object) -> None:
     if not user:
         return
-    user_id = getattr(user, "id", None)
+    user_id = getattr(user, "user_id", None)
     if not user_id:
         return
     username = getattr(user, "username", None)
-    first_name = getattr(user, "first_name", None)
+    first_name = getattr(user, "name", None)
     try:
         get_or_create_user(user_id, username, first_name)
     except Exception as exc:
         logger.error("Ошибка регистрации пользователя %s: %s", user_id, exc)
-
-
-def _cleanup_tmp(tmp_dir: str) -> None:
-    try:
-        for f in os.listdir(tmp_dir):
-            os.remove(os.path.join(tmp_dir, f))
-        os.rmdir(tmp_dir)
-    except OSError as exc:
-        logger.warning("Не удалось очистить %s: %s", tmp_dir, exc)

@@ -1,5 +1,6 @@
-aiogram==3.17.0
+aiohttp>=3.9.0
 boto3>=1.34.0
+maxapi>=0.9.16
 httpx==0.27.0
 openai==1.58.1
 python-dotenv==1.0.1

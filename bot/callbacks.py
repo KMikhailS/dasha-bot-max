@@ -1,22 +1,20 @@
-"""Маршрутизация callback-запросов по префиксам."""
+"""Маршрутизация callback-запросов по префиксам (MAX)."""
 
 import asyncio
 import logging
 import threading
 import time
 
-from aiogram import Bot
-from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+from maxapi import Bot
+from maxapi.types.input_media import InputMedia
 
-from bot.states import AskQuestion, RenameRecord
+from bot.config import MAX_BOT_LINK
+from bot.states import fsm, UserState
 
 from bot.database import (
     PLANS,
-    add_referral,
     delete_record,
     get_record,
-    get_records_count,
     get_referral_count,
     get_referral_minutes_earned,
     get_user_balance,
@@ -24,7 +22,6 @@ from bot.database import (
     get_user_records,
     get_user_ref_code,
     get_user_settings,
-    is_user_onboarded,
     mark_payment_paid,
     save_payment,
     set_user_onboarded,
@@ -33,8 +30,11 @@ from bot.database import (
 from bot.keyboards import (
     ONBOARDING_MESSAGES,
     back_to_menu_kb,
+    callback_button,
     delete_confirm_kb,
     help_kb,
+    inline_keyboard,
+    link_button,
     main_menu_kb,
     onboarding_kb,
     plans_kb,
@@ -47,7 +47,7 @@ from bot.keyboards import (
 from bot.logo import edit_or_send_logo, send_logo
 from bot.payment import create_payment, get_payment_status
 from bot.report_generator import generate_report
-from bot.s3_storage import delete_object, download_text
+from bot.s3_storage import delete_object, download_text, get_presigned_url
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ MAIN_MENU_TEXT = (
     "Обрабатываю:\n"
     "🎵 Аудио и видео файлы\n"
     "🔗 Ссылки YouTube, VK, Instagram\n"
-    "💬 Голосовые из Telegram\n\n"
+    "💬 Голосовые сообщения\n\n"
     "Выбери, что хочешь сделать:"
 )
 
@@ -91,96 +91,110 @@ HELP_FAQ = {
 }
 
 
-async def dispatch_callback(callback: CallbackQuery, state: FSMContext | None = None) -> bool:
+async def dispatch_callback(
+    bot: Bot,
+    chat_id: int,
+    message_id: str | None,
+    user_id: int,
+    payload: str,
+) -> bool:
     """Обработать callback по префиксу. Возвращает True если обработан."""
-    payload = callback.data or ""
 
     if payload == "menu:main":
-        await _show_main_menu(callback)
+        await _show_main_menu(bot, chat_id, message_id)
         return True
 
     if payload.startswith("onboarding:"):
-        await _handle_onboarding(callback, payload)
+        await _handle_onboarding(bot, chat_id, message_id, user_id, payload)
         return True
 
     if payload.startswith("scenario:"):
-        await _handle_scenario(callback, payload)
+        await _handle_scenario(bot, chat_id, message_id, user_id, payload)
         return True
 
     if payload.startswith("record:"):
-        await _handle_record(callback, payload, state)
+        await _handle_record(bot, chat_id, message_id, user_id, payload)
         return True
 
     if payload.startswith("records:page:"):
         page = int(payload.split(":", 2)[2])
-        user_id = callback.from_user.id
         records = get_user_records(user_id, limit=100)
         count = len(records)
         await edit_or_send_logo(
-            callback.message,
+            bot, chat_id, message_id,
             f"📁 Твои записи ({count} шт.):",
-            reply_markup=records_list_kb(records, page=page),
+            attachments=[records_list_kb(records, page=page)],
             image="my_notes",
         )
         return True
 
     if payload.startswith("summary:gen:"):
         record_id = payload.split(":", 2)[2]
-        await _handle_report(callback, "summary", record_id)
+        await _handle_report(bot, chat_id, message_id, "summary", record_id)
         return True
 
     if payload.startswith("summary:back:"):
         record_id = payload.split(":", 2)[2]
-        await edit_or_send_logo(callback.message, "✅ Что сделать с текстом?",
-                                reply_markup=post_transcription_kb(record_id))
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "✅ Что сделать с текстом?",
+            attachments=[post_transcription_kb(record_id)],
+        )
         return True
 
     if payload.startswith("questions:gen:"):
         record_id = payload.split(":", 2)[2]
-        await _start_qa_mode(callback, record_id, state)
+        await _start_qa_mode(bot, chat_id, message_id, user_id, record_id)
         return True
 
     if payload.startswith("questions:back:"):
         record_id = payload.split(":", 2)[2]
-        if state:
-            await state.clear()
-        await edit_or_send_logo(callback.message, "✅ Что сделать с текстом?",
-                                reply_markup=post_transcription_kb(record_id))
+        fsm.clear(user_id)
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "✅ Что сделать с текстом?",
+            attachments=[post_transcription_kb(record_id)],
+        )
         return True
 
     if payload.startswith("report:"):
         parts = payload.split(":", 2)
         if len(parts) == 3:
             report_type, record_id = parts[1], parts[2]
-            await _handle_report(callback, report_type, record_id)
+            await _handle_report(bot, chat_id, message_id, report_type, record_id)
             return True
 
     if payload.startswith("reports:menu:"):
         record_id = payload.split(":", 2)[2]
-        await edit_or_send_logo(callback.message, "📊 Дополнительные отчёты:",
-                                reply_markup=reports_submenu_kb(record_id))
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "📊 Дополнительные отчёты:",
+            attachments=[reports_submenu_kb(record_id)],
+        )
         return True
 
     if payload.startswith("help:faq:"):
         topic = payload.split(":", 2)[2]
         text = HELP_FAQ.get(topic, "Раздел не найден.")
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔙 Назад к вопросам", callback_data="scenario:help")],
+        kb = inline_keyboard([
+            [callback_button("🔙 Назад к вопросам", "scenario:help")],
         ])
-        await edit_or_send_logo(callback.message, text, parse_mode="HTML",
-                                reply_markup=kb, image="faq")
+        await edit_or_send_logo(
+            bot, chat_id, message_id, text,
+            attachments=[kb], parse_mode="HTML", image="faq",
+        )
         return True
 
     if payload.startswith("settings:"):
-        await _handle_settings(callback, payload)
+        await _handle_settings(bot, chat_id, message_id, user_id, payload)
         return True
 
     if payload.startswith("plan:"):
-        await _handle_plan(callback, payload)
+        await _handle_plan(bot, chat_id, message_id, user_id, payload)
         return True
 
     if payload.startswith("referral:"):
-        await _handle_referral_callback(callback, payload)
+        await _show_referral(bot, chat_id, message_id, user_id)
         return True
 
     return False
@@ -208,63 +222,73 @@ async def _load_transcription(record: dict) -> str:
     s3_key = record.get("text_s3_key")
     if s3_key:
         return await asyncio.to_thread(download_text, s3_key)
-    # Fallback для старых записей, сохранённых в БД
     return record.get("transcription_text") or ""
 
 
-async def _handle_report(callback: CallbackQuery, report_type: str, record_id: str) -> None:
+async def _handle_report(
+    bot: Bot, chat_id: int, message_id: str | None,
+    report_type: str, record_id: str,
+) -> None:
     """Генерация отчёта по record_id и отправка результата."""
     record = get_record(record_id)
     if not record:
-        await edit_or_send_logo(callback.message, "⚠️ Запись не найдена.",
-                                reply_markup=back_to_menu_kb())
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "⚠️ Запись не найдена.",
+            attachments=[back_to_menu_kb()],
+        )
         return
 
     text = await _load_transcription(record)
     if not text.strip():
-        await edit_or_send_logo(callback.message, "⚠️ Текст записи пуст.",
-                                reply_markup=post_transcription_kb(record_id))
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "⚠️ Текст записи пуст.",
+            attachments=[post_transcription_kb(record_id)],
+        )
         return
 
     label = _REPORT_LABELS.get(report_type, report_type)
-    status_msg = await callback.message.answer(f"⏳ Генерирую: {label}…")
+    status_result = await bot.send_message(chat_id=chat_id, text=f"⏳ Генерирую: {label}…")
+    status_mid = None
+    if status_result and status_result.message and status_result.message.body:
+        status_mid = status_result.message.body.mid
 
     result = await asyncio.to_thread(generate_report, report_type, text)
 
     if not result:
-        try:
-            await status_msg.edit_text(f"❌ Не удалось сгенерировать: {label}")
-        except Exception:
-            pass
+        if status_mid:
+            try:
+                await bot.edit_message(message_id=status_mid, text=f"❌ Не удалось сгенерировать: {label}")
+            except Exception:
+                pass
         return
 
-    try:
-        await status_msg.edit_text(f"✅ {label} готов!")
-    except Exception:
-        pass
-
-    # Отправляем результат в expandable blockquote, если влезает
-    expandable = f"<blockquote expandable>{result}</blockquote>"
-    if len(expandable) < 4096:
+    if status_mid:
         try:
-            await callback.message.answer(expandable, parse_mode="HTML",
-                                          reply_markup=post_transcription_kb(record_id))
+            await bot.edit_message(message_id=status_mid, text=f"✅ {label} готов!")
         except Exception:
-            await callback.message.answer(result, parse_mode=None,
-                                          reply_markup=post_transcription_kb(record_id))
+            pass
+
+    # Отправляем результат
+    if len(result) < 4000:
+        await bot.send_message(
+            chat_id=chat_id, text=result,
+            attachments=[post_transcription_kb(record_id)],
+        )
     else:
         # Длинный текст — отправляем файлом
         import os
         import tempfile
-        from aiogram.types import FSInputFile
         tmp_dir = tempfile.mkdtemp(prefix="report_")
         filename = f"{report_type}_{record['title']}.txt"
         path = os.path.join(tmp_dir, filename)
         with open(path, "w", encoding="utf-8") as f:
             f.write(result)
-        await callback.message.answer_document(
-            FSInputFile(path),
-            reply_markup=post_transcription_kb(record_id),
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"📄 {label}",
+            attachments=[InputMedia(path=path), post_transcription_kb(record_id)],
         )
         try:
             os.remove(path)
@@ -273,109 +297,129 @@ async def _handle_report(callback: CallbackQuery, report_type: str, record_id: s
             pass
 
 
-async def _start_qa_mode(callback: CallbackQuery, record_id: str, state: FSMContext | None) -> None:
+async def _start_qa_mode(
+    bot: Bot, chat_id: int, message_id: str | None,
+    user_id: int, record_id: str,
+) -> None:
     """Перевести пользователя в режим вопросов по тексту."""
     record = get_record(record_id)
     if not record:
-        await edit_or_send_logo(callback.message, "⚠️ Запись не найдена.",
-                                reply_markup=back_to_menu_kb())
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "⚠️ Запись не найдена.",
+            attachments=[back_to_menu_kb()],
+        )
         return
 
-    if state:
-        await state.set_state(AskQuestion.waiting_for_question)
-        await state.update_data(qa_record_id=record_id)
+    fsm.set_state(user_id, UserState.WAITING_FOR_QUESTION)
+    fsm.update_data(user_id, qa_record_id=record_id)
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Назад к действиям", callback_data=f"questions:back:{record_id}")],
+    kb = inline_keyboard([
+        [callback_button("🔙 Назад к действиям", f"questions:back:{record_id}")],
     ])
     await edit_or_send_logo(
-        callback.message,
+        bot, chat_id, message_id,
         "❓ Задай любой вопрос по тексту — я отвечу на основе содержания записи.\n\n"
         "Просто напиши свой вопрос:",
-        reply_markup=kb,
+        attachments=[kb],
     )
 
 
-async def _show_main_menu(callback: CallbackQuery) -> None:
-    await edit_or_send_logo(callback.message, MAIN_MENU_TEXT, reply_markup=main_menu_kb())
+async def _show_main_menu(bot: Bot, chat_id: int, message_id: str | None) -> None:
+    await edit_or_send_logo(
+        bot, chat_id, message_id, MAIN_MENU_TEXT,
+        attachments=[main_menu_kb()],
+    )
 
 
-async def _handle_onboarding(callback: CallbackQuery, payload: str) -> None:
+async def _handle_onboarding(
+    bot: Bot, chat_id: int, message_id: str | None,
+    user_id: int, payload: str,
+) -> None:
     parts = payload.split(":")
     if len(parts) == 3 and parts[1] == "step":
         step = int(parts[2])
         text = ONBOARDING_MESSAGES.get(step, "")
         if text:
-            await edit_or_send_logo(callback.message, text, reply_markup=onboarding_kb(step))
+            await edit_or_send_logo(
+                bot, chat_id, message_id, text,
+                attachments=[onboarding_kb(step)],
+            )
         if step == 3:
-            set_user_onboarded(callback.from_user.id)
+            set_user_onboarded(user_id)
 
 
-async def _handle_scenario(callback: CallbackQuery, payload: str) -> None:
+async def _handle_scenario(
+    bot: Bot, chat_id: int, message_id: str | None,
+    user_id: int, payload: str,
+) -> None:
     scenario = payload.split(":", 1)[1]
 
     if scenario == "record":
         await edit_or_send_logo(
-            callback.message,
+            bot, chat_id, message_id,
             "🎤 Готова слушать! Запиши голосовое сообщение — я сразу его расшифрую ✨",
-            reply_markup=back_to_menu_kb(),
+            attachments=[back_to_menu_kb()],
             image="voice_message",
         )
 
     elif scenario == "upload":
         await edit_or_send_logo(
-            callback.message,
+            bot, chat_id, message_id,
             "📤 Отправь мне файл или ссылку — я приму почти всё!\n\n"
             "🎵 Аудио: MP3, WAV, OGG, FLAC, M4A\n"
             "🎬 Видео: MP4, AVI, MOV, MKV, WebM\n"
             "🔗 Ссылки: YouTube, TikTok, VK, Instagram и другие",
-            reply_markup=back_to_menu_kb(),
+            attachments=[back_to_menu_kb()],
             image="send_file",
         )
 
     elif scenario == "records":
-        user_id = callback.from_user.id
         records = get_user_records(user_id, limit=100)
         if not records:
-            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🎤 Записать аудио", callback_data="scenario:record")],
-                [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+            kb = inline_keyboard([
+                [callback_button("🎤 Записать аудио", "scenario:record")],
+                [callback_button("🔙 Главное меню", "menu:main")],
             ])
             await edit_or_send_logo(
-                callback.message,
+                bot, chat_id, message_id,
                 "📁 Здесь пока пусто. Запиши первое аудио — и оно появится тут!",
-                reply_markup=kb,
+                attachments=[kb],
                 image="my_notes",
             )
         else:
             await edit_or_send_logo(
-                callback.message,
+                bot, chat_id, message_id,
                 f"📁 Твои записи ({len(records)} шт.):",
-                reply_markup=records_list_kb(records, page=0),
+                attachments=[records_list_kb(records, page=0)],
                 image="my_notes",
             )
 
     elif scenario == "referral":
-        await _show_referral(callback)
-
+        await _show_referral(bot, chat_id, message_id, user_id)
 
     elif scenario == "plans":
-        user_id = callback.from_user.id
         plan_info = get_user_plan_info(user_id)
         await edit_or_send_logo(
-            callback.message,
+            bot, chat_id, message_id,
             "⭐ Выбери тариф, который подходит именно тебе:",
-            reply_markup=plans_kb(current_code=plan_info["code"]),
+            attachments=[plans_kb(current_code=plan_info["code"])],
             image="payments",
         )
 
     elif scenario == "help":
-        await edit_or_send_logo(callback.message, "❓ Чем могу помочь?", reply_markup=help_kb(),
-                                image="faq")
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "❓ Чем могу помочь?",
+            attachments=[help_kb()],
+            image="faq",
+        )
 
 
-async def _handle_record(callback: CallbackQuery, payload: str, state: FSMContext | None = None) -> None:
+async def _handle_record(
+    bot: Bot, chat_id: int, message_id: str | None,
+    user_id: int, payload: str,
+) -> None:
     parts = payload.split(":", 2)
     if len(parts) < 3:
         return
@@ -383,9 +427,12 @@ async def _handle_record(callback: CallbackQuery, payload: str, state: FSMContex
 
     record = get_record(record_id)
     if not record:
-        await edit_or_send_logo(callback.message, "⚠️ Запись не найдена.",
-                                reply_markup=back_to_menu_kb(),
-                                image="my_notes")
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "⚠️ Запись не найдена.",
+            attachments=[back_to_menu_kb()],
+            image="my_notes",
+        )
         return
 
     if action == "open":
@@ -393,36 +440,36 @@ async def _handle_record(callback: CallbackQuery, payload: str, state: FSMContex
         date = record["created_at"][:10] if record.get("created_at") else ""
         dur = record.get("duration_seconds")
         dur_str = f"{dur // 60}:{dur % 60:02d}" if dur else "—"
-        text = f"📄 <b>{title}</b>\n📅 {date}\n⏱ {dur_str}"
-        await edit_or_send_logo(callback.message, text, parse_mode="HTML",
-                                reply_markup=record_card_kb(record_id),
-                                image="my_notes")
+        text = f"📄 {title}\n📅 {date}\n⏱ {dur_str}"
+        await edit_or_send_logo(
+            bot, chat_id, message_id, text,
+            attachments=[record_card_kb(record_id)],
+            image="my_notes",
+        )
 
     elif action == "view":
         text = await _load_transcription(record) or "Текст не найден."
-        # Обрезаем текст, чтобы влез в expandable blockquote (лимит 4096 символов)
-        max_text_len = 4096 - len("<blockquote expandable></blockquote>")
-        if len(text) > max_text_len:
-            text = text[:max_text_len - 20] + "…\n\n(текст обрезан)"
-        expandable = f"<blockquote expandable>{text}</blockquote>"
-        try:
-            await callback.message.answer(expandable, parse_mode="HTML",
-                                          reply_markup=record_card_kb(record_id))
-        except Exception:
-            await callback.message.answer(text, parse_mode=None,
-                                          reply_markup=record_card_kb(record_id))
+        if len(text) > 4000:
+            text = text[:3980] + "…\n\n(текст обрезан)"
+        await bot.send_message(
+            chat_id=chat_id, text=text,
+            attachments=[record_card_kb(record_id)],
+        )
 
     elif action == "actions":
-        await edit_or_send_logo(callback.message, "✅ Что сделать с текстом?",
-                                reply_markup=post_transcription_kb(record_id),
-                                image="my_notes")
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "✅ Что сделать с текстом?",
+            attachments=[post_transcription_kb(record_id)],
+            image="my_notes",
+        )
 
     elif action == "delete":
         title = record["title"]
         await edit_or_send_logo(
-            callback.message,
+            bot, chat_id, message_id,
             f"🗑️ Удалить запись «{title}»?\nЭто действие нельзя отменить.",
-            reply_markup=delete_confirm_kb(record_id),
+            attachments=[delete_confirm_kb(record_id)],
             image="my_notes",
         )
 
@@ -434,32 +481,57 @@ async def _handle_record(callback: CallbackQuery, payload: str, state: FSMContex
             except Exception as exc:
                 logger.warning("Не удалось удалить S3 объект %s: %s", s3_key, exc)
         delete_record(record_id)
-        await edit_or_send_logo(callback.message, "🗑️ Запись удалена.",
-                                reply_markup=back_to_menu_kb(),
-                                image="my_notes")
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "🗑️ Запись удалена.",
+            attachments=[back_to_menu_kb()],
+            image="my_notes",
+        )
 
     elif action == "rename":
-        if state:
-            await state.set_state(RenameRecord.waiting_for_title)
-            await state.update_data(rename_record_id=record_id)
-        await edit_or_send_logo(callback.message, "✏️ Отправь новое название для записи:",
-                                reply_markup=back_to_menu_kb(),
-                                image="my_notes")
+        fsm.set_state(user_id, UserState.WAITING_FOR_TITLE)
+        fsm.update_data(user_id, rename_record_id=record_id)
+        await edit_or_send_logo(
+            bot, chat_id, message_id,
+            "✏️ Отправь новое название для записи:",
+            attachments=[back_to_menu_kb()],
+            image="my_notes",
+        )
 
     elif action == "download":
+        s3_key = record.get("text_s3_key")
+        if s3_key:
+            # Генерируем presigned URL (действует 1 час) — не скачиваем через бот
+            url = await asyncio.to_thread(get_presigned_url, s3_key, 3600)
+            if url:
+                kb = inline_keyboard([
+                    [link_button(f"⬇️ Скачать «{record['title']}»", url)],
+                    [callback_button("🔙 Назад", f"record:open:{record_id}")],
+                ])
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text="📄 Ссылка действует 1 час:",
+                    attachments=[kb],
+                )
+                return
+            # Fallback: генерация presigned URL не удалась — отдаём файлом
+
         text = await _load_transcription(record)
         if not text:
-            await callback.message.answer("⚠️ Текст записи пуст.")
+            await bot.send_message(chat_id=chat_id, text="⚠️ Текст записи пуст.")
             return
         import os
         import tempfile
-        from aiogram.types import FSInputFile
         tmp_dir = tempfile.mkdtemp(prefix="download_")
         filename = f"{record['title']}.txt"
         path = os.path.join(tmp_dir, filename)
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-        await callback.message.answer_document(FSInputFile(path))
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"📄 {record['title']}",
+            attachments=[InputMedia(path=path)],
+        )
         try:
             os.remove(path)
             os.rmdir(tmp_dir)
@@ -467,49 +539,52 @@ async def _handle_record(callback: CallbackQuery, payload: str, state: FSMContex
             pass
 
 
-async def _handle_settings(callback: CallbackQuery, payload: str) -> None:
-    user_id = callback.from_user.id
+async def _handle_settings(
+    bot: Bot, chat_id: int, message_id: str | None,
+    user_id: int, payload: str,
+) -> None:
     parts = payload.split(":")
 
     if len(parts) == 2:
         param = parts[1]
         if param == "lang":
-            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🤖 Авто", callback_data="settings:lang:auto")],
-                [InlineKeyboardButton(text="🇷🇺 Русский", callback_data="settings:lang:ru")],
-                [InlineKeyboardButton(text="🇬🇧 English", callback_data="settings:lang:en")],
-                [InlineKeyboardButton(text="🔙 Назад", callback_data="settings:back")],
+            kb = inline_keyboard([
+                [callback_button("🤖 Авто", "settings:lang:auto")],
+                [callback_button("🇷🇺 Русский", "settings:lang:ru")],
+                [callback_button("🇬🇧 English", "settings:lang:en")],
+                [callback_button("🔙 Назад", "settings:back")],
             ])
-            await edit_or_send_logo(callback.message, "🌐 Выбери язык транскрибации:", reply_markup=kb)
+            await edit_or_send_logo(bot, chat_id, message_id,
+                                    "🌐 Выбери язык транскрибации:", attachments=[kb])
         elif param == "diarization":
-            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="✅ Вкл", callback_data="settings:diarization:on")],
-                [InlineKeyboardButton(text="❌ Выкл", callback_data="settings:diarization:off")],
-                [InlineKeyboardButton(text="🔙 Назад", callback_data="settings:back")],
+            kb = inline_keyboard([
+                [callback_button("✅ Вкл", "settings:diarization:on")],
+                [callback_button("❌ Выкл", "settings:diarization:off")],
+                [callback_button("🔙 Назад", "settings:back")],
             ])
-            await edit_or_send_logo(callback.message, "👥 Разделение по спикерам:", reply_markup=kb)
+            await edit_or_send_logo(bot, chat_id, message_id,
+                                    "👥 Разделение по спикерам:", attachments=[kb])
         elif param == "export":
-            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="TXT", callback_data="settings:export:txt")],
-                [InlineKeyboardButton(text="DOCX", callback_data="settings:export:docx")],
-                [InlineKeyboardButton(text="PDF", callback_data="settings:export:pdf")],
-                [InlineKeyboardButton(text="🔙 Назад", callback_data="settings:back")],
+            kb = inline_keyboard([
+                [callback_button("TXT", "settings:export:txt")],
+                [callback_button("DOCX", "settings:export:docx")],
+                [callback_button("PDF", "settings:export:pdf")],
+                [callback_button("🔙 Назад", "settings:back")],
             ])
-            await edit_or_send_logo(callback.message, "📤 Формат экспорта по умолчанию:", reply_markup=kb)
+            await edit_or_send_logo(bot, chat_id, message_id,
+                                    "📤 Формат экспорта по умолчанию:", attachments=[kb])
         elif param == "autotitle":
-            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="✅ Вкл (дата+тема)", callback_data="settings:autotitle:on")],
-                [InlineKeyboardButton(text="❌ Выкл", callback_data="settings:autotitle:off")],
-                [InlineKeyboardButton(text="🔙 Назад", callback_data="settings:back")],
+            kb = inline_keyboard([
+                [callback_button("✅ Вкл (дата+тема)", "settings:autotitle:on")],
+                [callback_button("❌ Выкл", "settings:autotitle:off")],
+                [callback_button("🔙 Назад", "settings:back")],
             ])
-            await edit_or_send_logo(callback.message, "⏰ Авто-название:", reply_markup=kb)
+            await edit_or_send_logo(bot, chat_id, message_id,
+                                    "⏰ Авто-название:", attachments=[kb])
         elif param == "back":
             s = get_user_settings(user_id)
-            await edit_or_send_logo(callback.message, "⚙️ Настройки:", reply_markup=settings_kb(s))
+            await edit_or_send_logo(bot, chat_id, message_id,
+                                    "⚙️ Настройки:", attachments=[settings_kb(s)])
         return
 
     if len(parts) == 3:
@@ -524,69 +599,68 @@ async def _handle_settings(callback: CallbackQuery, payload: str) -> None:
             update_user_setting(user_id, "auto_title", 1 if value == "on" else 0)
 
         s = get_user_settings(user_id)
-        await edit_or_send_logo(callback.message, "✅ Настройки обновлены!\n\n⚙️ Настройки:",
-                                reply_markup=settings_kb(s))
+        await edit_or_send_logo(bot, chat_id, message_id,
+                                "✅ Настройки обновлены!\n\n⚙️ Настройки:",
+                                attachments=[settings_kb(s)])
 
 
 # ── Тарифы и оплата ──────────────────────────────────────
 
-async def _handle_plan(callback: CallbackQuery, payload: str) -> None:
-    """Обработка callback'ов plan:current:{code} и plan:buy:{code}."""
+async def _handle_plan(
+    bot: Bot, chat_id: int, message_id: str | None,
+    user_id: int, payload: str,
+) -> None:
+    """Обработка callback'ов plan:current:{code}, plan:buy:{code}, plan:pay:{code}."""
     parts = payload.split(":")
-    user_id = callback.from_user.id
 
     if len(parts) >= 3 and parts[1] == "current":
-        # Показать информацию о текущем тарифе
         plan_info = get_user_plan_info(user_id)
         balance = plan_info["balance"]
-        if balance == -1:
-            balance_str = "безлимит"
-        else:
-            balance_str = f"{balance} мин"
+        balance_str = "безлимит" if balance == -1 else f"{balance} мин"
         text = (
-            f"📋 <b>Твой тариф: {plan_info['name']}</b>\n\n"
+            f"📋 Твой тариф: {plan_info['name']}\n\n"
             f"⏱ Остаток: {balance_str}\n"
         )
-        await edit_or_send_logo(callback.message, text, parse_mode="HTML",
-                                reply_markup=plans_kb(current_code=plan_info["code"]),
-                                image="payments")
+        await edit_or_send_logo(
+            bot, chat_id, message_id, text,
+            attachments=[plans_kb(current_code=plan_info["code"])],
+            image="payments",
+        )
         return
 
     if len(parts) >= 3 and parts[1] == "buy":
         plan_code = parts[2]
         plan = PLANS.get(plan_code)
         if not plan:
-            await edit_or_send_logo(callback.message, "⚠️ Тариф не найден.",
-                                    reply_markup=back_to_menu_kb())
+            await edit_or_send_logo(
+                bot, chat_id, message_id,
+                "⚠️ Тариф не найден.",
+                attachments=[back_to_menu_kb()],
+            )
             return
 
         plan_name, plan_minutes, plan_price = plan
         if plan_price <= 0:
-            await edit_or_send_logo(callback.message, "🌿 Бесплатный тариф уже активен!",
-                                    reply_markup=back_to_menu_kb())
+            await edit_or_send_logo(
+                bot, chat_id, message_id,
+                "🌿 Бесплатный тариф уже активен!",
+                attachments=[back_to_menu_kb()],
+            )
             return
 
-        if plan_minutes == -1:
-            minutes_str = "безлимит"
-        else:
-            minutes_str = f"+{plan_minutes} мин"
+        minutes_str = "безлимит" if plan_minutes == -1 else f"+{plan_minutes} мин"
 
-        # Подтверждение покупки
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text=f"💳 Оплатить {plan_price}₽",
-                callback_data=f"plan:pay:{plan_code}",
-            )],
-            [InlineKeyboardButton(text="🔙 Назад к тарифам", callback_data="scenario:plans")],
+        kb = inline_keyboard([
+            [callback_button(f"💳 Оплатить {plan_price}₽", f"plan:pay:{plan_code}")],
+            [callback_button("🔙 Назад к тарифам", "scenario:plans")],
         ])
         await edit_or_send_logo(
-            callback.message,
-            f"🛒 <b>Тариф «{plan_name}»</b>\n\n"
+            bot, chat_id, message_id,
+            f"🛒 Тариф «{plan_name}»\n\n"
             f"📦 {minutes_str} транскрибации\n"
             f"💰 Стоимость: {plan_price}₽\n\n"
             f"Нажми «Оплатить» для перехода к оплате.",
-            parse_mode="HTML",
-            reply_markup=kb,
+            attachments=[kb],
         )
         return
 
@@ -594,19 +668,25 @@ async def _handle_plan(callback: CallbackQuery, payload: str) -> None:
         plan_code = parts[2]
         plan = PLANS.get(plan_code)
         if not plan:
-            await edit_or_send_logo(callback.message, "⚠️ Тариф не найден.",
-                                    reply_markup=back_to_menu_kb())
+            await edit_or_send_logo(
+                bot, chat_id, message_id,
+                "⚠️ Тариф не найден.",
+                attachments=[back_to_menu_kb()],
+            )
             return
 
         plan_name, _, plan_price = plan
 
-        await callback.message.answer("⏳ Создаю платёж…")
+        await bot.send_message(chat_id=chat_id, text="⏳ Создаю платёж…")
 
         result = await asyncio.to_thread(
             create_payment, plan_price, f"Тариф «{plan_name}» — {plan_price}₽"
         )
         if not result:
-            await callback.message.answer("❌ Не удалось создать платёж. Попробуй позже.")
+            await bot.send_message(
+                chat_id=chat_id,
+                text="❌ Не удалось создать платёж. Попробуй позже.",
+            )
             return
 
         payment_id, payment_url = result
@@ -616,18 +696,21 @@ async def _handle_plan(callback: CallbackQuery, payload: str) -> None:
         except Exception as exc:
             logger.error("Ошибка сохранения платежа %s: %s", payment_id, exc)
 
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Оплатить", url=payment_url)],
-            [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+        kb = inline_keyboard([
+            [link_button("💳 Оплатить", payment_url)],
+            [callback_button("🔙 Главное меню", "menu:main")],
         ])
-        await callback.message.answer("Нажми кнопку ниже для оплаты:", reply_markup=kb)
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Нажми кнопку ниже для оплаты:",
+            attachments=[kb],
+        )
 
         # Запускаем поллинг статуса платежа
-        bot: Bot = callback.message.bot
         loop = asyncio.get_running_loop()
         threading.Thread(
             target=_poll_plan_payment,
-            args=(bot, loop, callback.message.chat.id, user_id, payment_id, plan_code),
+            args=(bot, loop, chat_id, user_id, payment_id, plan_code),
             daemon=True,
         ).start()
 
@@ -657,16 +740,15 @@ def _poll_plan_payment(
             try:
                 mark_payment_paid(payment_id, user_id, subscription_code=plan_code)
                 new_balance = get_user_balance(user_id)
-                if new_balance == -1:
-                    bal_str = "безлимит"
-                else:
-                    bal_str = f"{new_balance} мин"
+                bal_str = "безлимит" if new_balance == -1 else f"{new_balance} мин"
                 asyncio.run_coroutine_threadsafe(
                     bot.send_message(
-                        chat_id,
-                        f"✅ Оплата прошла успешно!\n"
-                        f"Тариф «{plan_name}» активирован.\n"
-                        f"Твой баланс: {bal_str}",
+                        chat_id=chat_id,
+                        text=(
+                            f"✅ Оплата прошла успешно!\n"
+                            f"Тариф «{plan_name}» активирован.\n"
+                            f"Твой баланс: {bal_str}"
+                        ),
                     ),
                     loop,
                 )
@@ -676,7 +758,7 @@ def _poll_plan_payment(
 
         if status == "canceled":
             asyncio.run_coroutine_threadsafe(
-                bot.send_message(chat_id, "❌ Платёж отменён."),
+                bot.send_message(chat_id=chat_id, text="❌ Платёж отменён."),
                 loop,
             )
             return
@@ -684,32 +766,27 @@ def _poll_plan_payment(
 
 # ── Реферальная программа ─────────────────────────────────
 
-async def _show_referral(callback: CallbackQuery) -> None:
+async def _show_referral(
+    bot: Bot, chat_id: int, message_id: str | None, user_id: int,
+) -> None:
     """Показать реферальную ссылку и статистику."""
-    user_id = callback.from_user.id
     ref_code = get_user_ref_code(user_id)
     count = get_referral_count(user_id)
     earned = get_referral_minutes_earned(user_id)
 
-    bot_info = await callback.message.bot.get_me()
-    bot_username = bot_info.username or "dasha_bot"
-    ref_link = f"https://t.me/{bot_username}?start=ref_{ref_code}"
-
+    ref_link = f"{MAX_BOT_LINK}?start=ref_{ref_code}"
     text = (
-        f"💌 <b>Пригласи друга!</b>\n\n"
-        f"Поделись ссылкой — и вы оба получите по <b>+60 минут</b> бесплатно.\n\n"
-        f"🔗 Твоя ссылка:\n<code>{ref_link}</code>\n\n"
+        f"💌 Пригласи друга!\n\n"
+        f"Поделись ссылкой — и вы оба получите по +60 минут бесплатно.\n\n"
+        f"🔗 Твоя ссылка: {ref_link}\n\n"
         f"👥 Приглашено: {count}\n"
         f"⏱ Заработано минут: {earned}"
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+    kb = inline_keyboard([
+        [callback_button("🔙 Главное меню", "menu:main")],
     ])
-    await edit_or_send_logo(callback.message, text, parse_mode="HTML", reply_markup=kb,
-                            image="invite_friend")
-
-
-async def _handle_referral_callback(callback: CallbackQuery, payload: str) -> None:
-    """Обработка callback'ов referral:*."""
-    # На данный момент все referral: callback'ы ведут на показ реферальной страницы
-    await _show_referral(callback)
+    await edit_or_send_logo(
+        bot, chat_id, message_id, text,
+        attachments=[kb],
+        image="invite_friend",
+    )

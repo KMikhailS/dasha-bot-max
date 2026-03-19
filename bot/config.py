@@ -5,7 +5,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "")
+MAX_BOT_NAME = os.getenv("MAX_BOT_NAME", "transcriber_bot")
+MAX_BOT_LINK = f"https://max.ru/{MAX_BOT_NAME}"
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 YOKASSA_SHOP_ID = os.getenv("YOKASSA_SHOP_ID", "")
@@ -30,8 +32,8 @@ SUPPORTED_AUDIO_EXTENSIONS = {
 
 def validate_config() -> None:
     """Проверяет, что все обязательные переменные окружения заданы."""
-    if not TELEGRAM_BOT_TOKEN:
-        sys.exit("Ошибка: переменная TELEGRAM_BOT_TOKEN не задана")
+    if not MAX_BOT_TOKEN:
+        sys.exit("Ошибка: переменная MAX_BOT_TOKEN не задана")
     if not OPENAI_API_KEY:
         sys.exit("Ошибка: переменная OPENAI_API_KEY не задана")
     if not OPENROUTER_API_KEY:

@@ -1,31 +1,47 @@
-"""Все клавиатуры бота (InlineKeyboardMarkup)."""
+"""Все клавиатуры бота (MAX inline_keyboard format)."""
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from maxapi.types import CallbackButton, LinkButton, ButtonsPayload
+from maxapi.types.attachments.attachment import Attachment
 
 
-def main_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎤 Записать аудио", callback_data="scenario:record")],
-        [InlineKeyboardButton(text="📤 Загрузить файл", callback_data="scenario:upload")],
-        [InlineKeyboardButton(text="📁 Мои записи", callback_data="scenario:records")],
-        [InlineKeyboardButton(text="💌 Пригласи друга", callback_data="scenario:referral")],
-        [InlineKeyboardButton(text="⭐ Тарифы", callback_data="scenario:plans")],
-        [InlineKeyboardButton(text="❓ Помощь", callback_data="scenario:help")],
+def callback_button(text: str, payload: str) -> CallbackButton:
+    """Inline button that triggers a callback with payload."""
+    return CallbackButton(text=text, payload=payload)
+
+
+def link_button(text: str, url: str) -> LinkButton:
+    """Inline button that opens a URL."""
+    return LinkButton(text=text, url=url)
+
+
+def inline_keyboard(buttons: list[list]) -> Attachment:
+    """Wrap button rows into a packed Attachment ready for send_message."""
+    return ButtonsPayload(buttons=buttons).pack()
+
+
+def main_menu_kb() -> ButtonsPayload:
+    return inline_keyboard([
+        [callback_button("🎤 Записать аудио", "scenario:record")],
+        [callback_button("📤 Загрузить файл", "scenario:upload")],
+        [callback_button("📁 Мои записи", "scenario:records")],
+        [callback_button("💌 Пригласи друга", "scenario:referral")],
+        [callback_button("⭐ Тарифы", "scenario:plans")],
+        [callback_button("❓ Помощь", "scenario:help")],
     ])
 
 
-def onboarding_kb(step: int) -> InlineKeyboardMarkup:
+def onboarding_kb(step: int) -> ButtonsPayload:
     if step == 1:
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Далее ▶", callback_data="onboarding:step:2")],
+        return inline_keyboard([
+            [callback_button("Далее ▶", "onboarding:step:2")],
         ])
     if step == 2:
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Круто! Далее ▶", callback_data="onboarding:step:3")],
+        return inline_keyboard([
+            [callback_button("Круто! Далее ▶", "onboarding:step:3")],
         ])
     # step 3
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🚀 Начать!", callback_data="menu:main")],
+    return inline_keyboard([
+        [callback_button("🚀 Начать!", "menu:main")],
     ])
 
 
@@ -36,39 +52,38 @@ ONBOARDING_MESSAGES = {
 }
 
 
-def back_to_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+def back_to_menu_kb() -> ButtonsPayload:
+    return inline_keyboard([
+        [callback_button("🔙 Главное меню", "menu:main")],
     ])
 
 
-def post_transcription_kb(record_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✨ Краткий конспект", callback_data=f"summary:gen:{record_id}")],
-        [InlineKeyboardButton(text="💡 Ключевые инсайты", callback_data=f"report:insights:{record_id}")],
-        [InlineKeyboardButton(text="✅ Список задач", callback_data=f"report:action_items:{record_id}")],
-        [InlineKeyboardButton(text="❓ Вопросы к тексту", callback_data=f"questions:gen:{record_id}")],
-        # [InlineKeyboardButton(text="📊 Дополнительные отчёты ▶", callback_data=f"reports:menu:{record_id}")],
-        [InlineKeyboardButton(text="🔙 Назад к записи", callback_data=f"record:open:{record_id}")],
+def post_transcription_kb(record_id: str) -> ButtonsPayload:
+    return inline_keyboard([
+        [callback_button("✨ Краткий конспект", f"summary:gen:{record_id}")],
+        [callback_button("💡 Ключевые инсайты", f"report:insights:{record_id}")],
+        [callback_button("✅ Список задач", f"report:action_items:{record_id}")],
+        [callback_button("❓ Вопросы к тексту", f"questions:gen:{record_id}")],
+        [callback_button("🔙 Назад к записи", f"record:open:{record_id}")],
     ])
 
 
-def reports_submenu_kb(record_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🧠 Mind Map", callback_data=f"report:mind_map:{record_id}")],
-        [InlineKeyboardButton(text="📈 SWOT-анализ", callback_data=f"report:swot:{record_id}")],
-        [InlineKeyboardButton(text="🕒 Timeline", callback_data=f"report:timeline:{record_id}")],
-        [InlineKeyboardButton(text="🗣️ Цитаты спикеров", callback_data=f"report:quotes:{record_id}")],
-        [InlineKeyboardButton(text="🎯 Решения и договорённости", callback_data=f"report:decisions:{record_id}")],
-        [InlineKeyboardButton(text="📝 Глоссарий терминов", callback_data=f"report:glossary:{record_id}")],
-        [InlineKeyboardButton(text="📊 Статистика текста", callback_data=f"report:stats:{record_id}")],
-        [InlineKeyboardButton(text="🌐 Перевод", callback_data=f"report:translate:{record_id}")],
-        [InlineKeyboardButton(text="📧 Письмо по итогам", callback_data=f"report:followup:{record_id}")],
-        [InlineKeyboardButton(text="🔙 Назад к действиям", callback_data=f"record:actions:{record_id}")],
+def reports_submenu_kb(record_id: str) -> ButtonsPayload:
+    return inline_keyboard([
+        [callback_button("🧠 Mind Map", f"report:mind_map:{record_id}")],
+        [callback_button("📈 SWOT-анализ", f"report:swot:{record_id}")],
+        [callback_button("🕒 Timeline", f"report:timeline:{record_id}")],
+        [callback_button("🗣️ Цитаты спикеров", f"report:quotes:{record_id}")],
+        [callback_button("🎯 Решения и договорённости", f"report:decisions:{record_id}")],
+        [callback_button("📝 Глоссарий терминов", f"report:glossary:{record_id}")],
+        [callback_button("📊 Статистика текста", f"report:stats:{record_id}")],
+        [callback_button("🌐 Перевод", f"report:translate:{record_id}")],
+        [callback_button("📧 Письмо по итогам", f"report:followup:{record_id}")],
+        [callback_button("🔙 Назад к действиям", f"record:actions:{record_id}")],
     ])
 
 
-def plans_kb(current_code: str = "free") -> InlineKeyboardMarkup:
+def plans_kb(current_code: str = "free") -> ButtonsPayload:
     plans = [
         ("free", "🌿 Free — 30 мин", 0),
         ("basic", "💜 Basic — 300 мин / 299₽", 299),
@@ -78,52 +93,46 @@ def plans_kb(current_code: str = "free") -> InlineKeyboardMarkup:
     buttons = []
     for code, label, price in plans:
         if code == current_code:
-            buttons.append([InlineKeyboardButton(
-                text=f"{label} ✅", callback_data=f"plan:current:{code}"
-            )])
+            buttons.append([callback_button(f"{label} ✅", f"plan:current:{code}")])
         elif price > 0:
-            buttons.append([InlineKeyboardButton(
-                text=label, callback_data=f"plan:buy:{code}"
-            )])
+            buttons.append([callback_button(label, f"plan:buy:{code}")])
         else:
-            buttons.append([InlineKeyboardButton(
-                text=label, callback_data=f"plan:current:{code}"
-            )])
-    buttons.append([InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+            buttons.append([callback_button(label, f"plan:current:{code}")])
+    buttons.append([callback_button("🔙 Главное меню", "menu:main")])
+    return inline_keyboard(buttons)
 
 
-def help_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🤔 Как записать аудио?", callback_data="help:faq:record")],
-        [InlineKeyboardButton(text="📎 Какие форматы поддерживаются?", callback_data="help:faq:formats")],
-        [InlineKeyboardButton(text="🌐 Как загрузить с YouTube?", callback_data="help:faq:youtube")],
-        [InlineKeyboardButton(text="💳 Как оплатить?", callback_data="help:faq:payment")],
-        [InlineKeyboardButton(text="👤 Связаться с поддержкой", callback_data="help:faq:support")],
-        [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+def help_kb() -> ButtonsPayload:
+    return inline_keyboard([
+        [callback_button("🤔 Как записать аудио?", "help:faq:record")],
+        [callback_button("📎 Какие форматы поддерживаются?", "help:faq:formats")],
+        [callback_button("🌐 Как загрузить с YouTube?", "help:faq:youtube")],
+        [callback_button("💳 Как оплатить?", "help:faq:payment")],
+        [callback_button("👤 Связаться с поддержкой", "help:faq:support")],
+        [callback_button("🔙 Главное меню", "menu:main")],
     ])
 
 
-def settings_kb(settings: dict) -> InlineKeyboardMarkup:
+def settings_kb(settings: dict) -> ButtonsPayload:
     lang = settings.get("transcription_language", "ru")
     lang_label = {"ru": "🇷🇺 Русский", "en": "🇬🇧 English", "auto": "🤖 Авто"}.get(lang, lang)
     diar = "✅ Вкл" if settings.get("diarization") else "❌ Выкл"
     fmt = settings.get("export_format", "txt").upper()
     auto_t = "✅ Вкл" if settings.get("auto_title", 1) else "❌ Выкл"
 
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🌐 Язык: {lang_label}", callback_data="settings:lang")],
-        [InlineKeyboardButton(text=f"👥 Спикеры: {diar}", callback_data="settings:diarization")],
-        [InlineKeyboardButton(text=f"📤 Экспорт: {fmt}", callback_data="settings:export")],
-        [InlineKeyboardButton(text=f"⏰ Авто-название: {auto_t}", callback_data="settings:autotitle")],
-        [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+    return inline_keyboard([
+        [callback_button(f"🌐 Язык: {lang_label}", "settings:lang")],
+        [callback_button(f"👥 Спикеры: {diar}", "settings:diarization")],
+        [callback_button(f"📤 Экспорт: {fmt}", "settings:export")],
+        [callback_button(f"⏰ Авто-название: {auto_t}", "settings:autotitle")],
+        [callback_button("🔙 Главное меню", "menu:main")],
     ])
 
 
 RECORDS_PAGE_SIZE = 5
 
 
-def records_list_kb(records: list[dict], page: int = 0) -> InlineKeyboardMarkup:
+def records_list_kb(records: list[dict], page: int = 0) -> ButtonsPayload:
     total = len(records)
     start = page * RECORDS_PAGE_SIZE
     end = start + RECORDS_PAGE_SIZE
@@ -135,57 +144,57 @@ def records_list_kb(records: list[dict], page: int = 0) -> InlineKeyboardMarkup:
         label = f"{r['title']} · {date}"
         if len(label) > 60:
             label = label[:57] + "…"
-        buttons.append([InlineKeyboardButton(text=label, callback_data=f"record:open:{r['id']}")])
+        buttons.append([callback_button(label, f"record:open:{r['id']}")])
 
     # Навигация по страницам
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="◀ Назад", callback_data=f"records:page:{page - 1}"))
+        nav.append(callback_button("◀ Назад", f"records:page:{page - 1}"))
     if end < total:
-        nav.append(InlineKeyboardButton(text="Вперёд ▶", callback_data=f"records:page:{page + 1}"))
+        nav.append(callback_button("Вперёд ▶", f"records:page:{page + 1}"))
     if nav:
         buttons.append(nav)
 
-    buttons.append([InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    buttons.append([callback_button("🔙 Главное меню", "menu:main")])
+    return inline_keyboard(buttons)
 
 
-def record_card_kb(record_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="👀 Посмотреть текст", callback_data=f"record:view:{record_id}")],
-        [InlineKeyboardButton(text="✨ Действия", callback_data=f"record:actions:{record_id}")],
-        [InlineKeyboardButton(text="✏️ Переименовать", callback_data=f"record:rename:{record_id}")],
-        [InlineKeyboardButton(text="📥 Скачать (.txt)", callback_data=f"record:download:{record_id}")],
-        [InlineKeyboardButton(text="🗑️ Удалить", callback_data=f"record:delete:{record_id}")],
-        [InlineKeyboardButton(text="🔙 К списку записей", callback_data="scenario:records")],
+def record_card_kb(record_id: str) -> ButtonsPayload:
+    return inline_keyboard([
+        [callback_button("👀 Посмотреть текст", f"record:view:{record_id}")],
+        [callback_button("✨ Действия", f"record:actions:{record_id}")],
+        [callback_button("✏️ Переименовать", f"record:rename:{record_id}")],
+        [callback_button("📥 Скачать (.txt)", f"record:download:{record_id}")],
+        [callback_button("🗑️ Удалить", f"record:delete:{record_id}")],
+        [callback_button("🔙 К списку записей", "scenario:records")],
     ])
 
 
-def delete_confirm_kb(record_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🗑️ Да, удалить", callback_data=f"record:confirm_delete:{record_id}")],
-        [InlineKeyboardButton(text="🔙 Отмена", callback_data=f"record:open:{record_id}")],
+def delete_confirm_kb(record_id: str) -> ButtonsPayload:
+    return inline_keyboard([
+        [callback_button("🗑️ Да, удалить", f"record:confirm_delete:{record_id}")],
+        [callback_button("🔙 Отмена", f"record:open:{record_id}")],
     ])
 
 
-def error_kb(error_type: str) -> InlineKeyboardMarkup:
+def error_kb(error_type: str) -> ButtonsPayload:
     if error_type == "transcription_error":
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+        return inline_keyboard([
+            [callback_button("🔙 Главное меню", "menu:main")],
         ])
     if error_type == "unsupported_format":
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📤 Загрузить другой файл", callback_data="scenario:upload")],
-            [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+        return inline_keyboard([
+            [callback_button("📤 Загрузить другой файл", "scenario:upload")],
+            [callback_button("🔙 Главное меню", "menu:main")],
         ])
     if error_type == "limit_exceeded":
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💌 Пригласить друга", callback_data="scenario:referral")],
-            [InlineKeyboardButton(text="⭐ Выбрать тариф", callback_data="scenario:plans")],
+        return inline_keyboard([
+            [callback_button("💌 Пригласить друга", "scenario:referral")],
+            [callback_button("⭐ Выбрать тариф", "scenario:plans")],
         ])
     if error_type == "unavailable_link":
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📤 Попробовать снова", callback_data="scenario:upload")],
-            [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu:main")],
+        return inline_keyboard([
+            [callback_button("📤 Попробовать снова", "scenario:upload")],
+            [callback_button("🔙 Главное меню", "menu:main")],
         ])
     return back_to_menu_kb()

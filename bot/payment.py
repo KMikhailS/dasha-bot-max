@@ -3,12 +3,12 @@ import uuid
 
 import httpx
 
-from bot.config import YOKASSA_SHOP_ID, YOKASSA_SECRET_KEY
+from bot.config import MAX_BOT_LINK, YOKASSA_SHOP_ID, YOKASSA_SECRET_KEY
 
 logger = logging.getLogger(__name__)
 
 YOKASSA_API_URL = "https://api.yookassa.ru/v3/payments"
-RETURN_URL = "https://t.me"
+RETURN_URL = MAX_BOT_LINK
 
 
 def create_payment(amount: int, description: str) -> tuple[str, str] | None:

@@ -21,7 +21,7 @@ _FORMAT_RULES = (
     "- Write the report in the SAME language as the original text.\n"
     "- Do NOT add meta-commentary like 'Here is the report' — return ONLY the report itself.\n"
     "- Do NOT use markdown tables.\n"
-    "- Format for Telegram HTML: use <b>bold</b> for section titles, "
+    "- Format as HTML: use <b>bold</b> for section titles, "
     "numbered lists (1. 2. 3.) and bullet points (•). "
     "Do NOT use markdown (no # headers, no *bold*, no **bold**). "
     "Only allowed HTML tags: <b>, <i>, <u>, <code>. "
@@ -188,7 +188,7 @@ PROMPTS: dict[str, str] = {
         "3. Keep a professional but friendly tone.\n"
         "4. Write the email in the SAME language as the original text.\n"
         "5. The email should be concise (under 300 words).\n"
-        "6. Do NOT use Telegram HTML formatting for this report — write as plain email text."
+        "6. Do NOT use HTML formatting for this report — write as plain email text."
     ),
 }
 
@@ -212,7 +212,7 @@ def answer_question(transcription: str, question: str) -> str | None:
         "4. Do NOT add information that is not in the transcription.\n"
         "5. Do NOT mention that your answer is based on the transcription, text, or recording. "
         "Just answer the question directly without referencing the source.\n"
-        "6. Format for Telegram HTML: use <b>bold</b> for emphasis. "
+        "6. Format as HTML: use <b>bold</b> for emphasis. "
         "Only allowed HTML tags: <b>, <i>, <u>, <code>. "
         "Do NOT use markdown."
     )
